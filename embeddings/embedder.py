@@ -39,14 +39,12 @@ class Embedder:
                 "Embedding input must contain non-empty text."
             )
 
-        vectors = list(
-            _load_model().embed(
-                texts,
-                batch_size=32
-            )
-        )
+        vectors = _load_model().embed(
+            texts,
+            batch_size=4
+)
 
         return np.asarray(
-            vectors,
+            list(vectors),
             dtype=np.float32
         )
