@@ -10,3 +10,4 @@ uploads/*
 !uploads/.gitkeep
 vector_data/*
 !vector_data/.gitkeep
+vector_data_backup/

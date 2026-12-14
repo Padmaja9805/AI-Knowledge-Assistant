@@ -2,6 +2,7 @@ import streamlit as st
 import requests
 from urllib.parse import quote
 import os
+import time
 from dotenv import load_dotenv
 
 # ============================================================
@@ -12,7 +13,7 @@ load_dotenv()
 
 try:
     configured_api_url = st.secrets.get("API_URL")
-except FileNotFoundError:
+except (FileNotFoundError, KeyError):
     configured_api_url = None
 
 API_URL = (
@@ -20,6 +21,7 @@ API_URL = (
     or os.getenv("API_URL")
     or "http://127.0.0.1:8000"
 ).strip().rstrip("/")
+
 if not API_URL.startswith(("http://", "https://")):
     API_URL = f"https://{API_URL}"
 
@@ -32,7 +34,6 @@ st.set_page_config(
 
 if "dark_mode" not in st.session_state:
     st.session_state.dark_mode = False
-
 
 # ============================================================
 # CUSTOM CSS
@@ -307,16 +308,25 @@ if "upload_widget_version" not in st.session_state:
 if "upload_notice" not in st.session_state:
     st.session_state.upload_notice = None
 
+if "backend_health_data" not in st.session_state:
+    st.session_state.backend_health_data = None
+
+if "backend_documents" not in st.session_state:
+    st.session_state.backend_documents = None
+
+if "backend_documents_checked_at" not in st.session_state:
+    st.session_state.backend_documents_checked_at = 0.0
+
 
 # ============================================================
 # API HELPERS
 # ============================================================
 
-def backend_health():
+def backend_health(timeout=8):
     try:
         response = requests.get(
             f"{API_URL}/health",
-            timeout=8
+            timeout=timeout
         )
 
         if response.status_code == 200:
@@ -328,12 +338,12 @@ def backend_health():
         return None
 
 
-def get_documents():
+def get_documents(timeout=5):
 
     try:
         response = requests.get(
             f"{API_URL}/documents",
-            timeout=30
+            timeout=timeout
         )
 
         if response.status_code == 200:
@@ -365,6 +375,67 @@ def get_documents():
             f"Could not connect to the backend: {error}"
         )
         return None
+
+
+@st.fragment(run_every=10)
+def render_backend_status():
+    health = backend_health(timeout=3)
+    st.session_state.backend_health_data = health
+
+    st.caption("SYSTEM STATUS")
+
+    if health is None:
+        st.warning(
+            "Backend is waking up or unavailable. Checking again automatically.",
+            icon="⚠️"
+        )
+        st.caption(f"API: {API_URL}")
+        if st.button("Retry connection now", use_container_width=True):
+            st.rerun(scope="fragment")
+        documents = None
+    else:
+        st.success(
+            "Backend connected · local indexing ready",
+            icon="✅"
+        )
+        if not health.get("llm"):
+            st.caption(
+                "Hosted answer generation is not configured; relevant "
+                "document excerpts are still available."
+            )
+        else:
+            st.caption(
+                "If hosted answer generation is unavailable, the app returns "
+                "relevant document excerpts instead."
+            )
+        if not health.get("vector_store"):
+            st.caption("Upload a document to enable document answers.")
+
+        checked_at = st.session_state.backend_documents_checked_at
+        if (
+            st.session_state.backend_documents is None
+            or time.monotonic() - checked_at >= 60
+        ):
+            st.session_state.backend_documents = get_documents(timeout=5)
+            st.session_state.backend_documents_checked_at = time.monotonic()
+        documents = st.session_state.backend_documents
+
+    st.divider()
+    st.caption("UPLOADED DOCUMENTS")
+    if health is None:
+        st.caption("Documents will appear when the backend connects.")
+    elif documents is None:
+        st.caption("Document list unavailable; retrying shortly.")
+    elif documents:
+        for document in documents:
+            name = (
+                document.get("name", "Unknown document")
+                if isinstance(document, dict)
+                else str(document)
+            )
+            st.caption(f"📄 {name}")
+    else:
+        st.caption("No indexed documents yet.")
 
 
 def upload_document(uploaded_file):
@@ -557,49 +628,7 @@ with st.sidebar:
         help="Switch between the light and dark appearance."
     )
 
-    st.caption("SYSTEM STATUS")
-
-    health = backend_health()
-
-    if health is None:
-
-        st.warning(
-            "Backend offline or unavailable",
-            icon="⚠️"
-        )
-
-    elif not health.get("llm"):
-
-        st.warning(
-            "Backend connected · configure HF_TOKEN for AI",
-            icon="⚠️"
-        )
-
-    else:
-
-        st.success(
-            "Backend and AI connected",
-            icon="✅"
-        )
-
-    if health is not None and not health.get("vector_store"):
-        st.caption("Upload a document to enable document answers.")
-
-    st.divider()
-    st.caption("UPLOADED DOCUMENTS")
-    sidebar_documents = get_documents()
-    if sidebar_documents is None:
-        st.caption("Document list unavailable.")
-    elif sidebar_documents:
-        for document in sidebar_documents:
-            name = (
-                document.get("name", "Unknown document")
-                if isinstance(document, dict)
-                else str(document)
-            )
-            st.caption(f"📄 {name}")
-    else:
-        st.caption("No indexed documents yet.")
+    render_backend_status()
 
     st.divider()
 

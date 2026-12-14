@@ -1,7 +1,7 @@
 import re
 from pathlib import Path
 
-from ai.huggingface_service import HuggingFaceService
+from ai.groq_service import GroqService
 from config.settings import settings
 from embeddings.embedder import Embedder
 from utils.logger import get_logger
@@ -32,7 +32,7 @@ class RAGPipeline:
     def __init__(self, embedder=None, llm=None, vector_store=None):
         self.logger = get_logger(__name__)
         self.embedder = embedder
-        self.llm = llm or HuggingFaceService()
+        self.llm = llm or GroqService()
         self.vector_store = vector_store
 
         if vector_store is None:
@@ -436,6 +436,41 @@ USER QUESTION:
 
 ANSWER:"""
 
+    @classmethod
+    def _extractive_fallback(cls, question, results):
+        question_terms = cls._content_terms(question)
+        candidates = []
+        for result in results:
+            text = result["chunk"].get("text", "").strip()
+            sentences = re.split(r"(?<=[.!?])\s+", text)
+            for sentence in sentences:
+                sentence = sentence.strip()
+                if sentence:
+                    overlap = len(
+                        question_terms & cls._content_terms(sentence)
+                    )
+                    candidates.append((overlap, sentence))
+
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        selected = []
+        for overlap, sentence in candidates:
+            if selected and overlap == 0:
+                break
+            if sentence not in selected:
+                selected.append(sentence)
+            if len(selected) == 3:
+                break
+
+        if not selected:
+            return OUT_OF_SCOPE_ANSWER
+
+        excerpts = "\n".join(f"- {sentence}" for sentence in selected)
+        return (
+            "The hosted answer service is unavailable. Here are the closest "
+            "matching passages from your documents:\n\n"
+            f"{excerpts}"
+        )
+
     def answer(self, question, recent_questions=None):
         question = question.strip()
         if not question:
@@ -492,10 +527,10 @@ ANSWER:"""
         try:
             answer = self.llm.generate(self._make_prompt(context, question))
         except Exception:
-            self.logger.exception("Hugging Face answer generation failed.")
-            raise
+            self.logger.exception("Groq answer generation failed.")
+            answer = self._extractive_fallback(question, results)
 
         if not isinstance(answer, str) or not answer.strip():
-            raise RuntimeError("The Hugging Face API returned an empty answer.")
+            raise RuntimeError("The Groq API returned an empty answer.")
 
         return {"answer": answer.strip(), "sources": sources}

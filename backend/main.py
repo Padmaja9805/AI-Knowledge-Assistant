@@ -46,7 +46,7 @@ def health():
     documents = document_manager.list_documents()
     return {
         "status": "healthy",
-        "llm": bool(settings.HF_TOKEN),
+        "llm": bool(settings.GROQ_API_KEY),
         "vector_store": rag_pipeline.vector_store is not None,
         "documents": len(documents),
     }

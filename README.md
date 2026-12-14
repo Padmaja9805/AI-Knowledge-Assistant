@@ -1,149 +1,209 @@
 # AI Knowledge Assistant
 
-## Run locally on Windows
+An AI-powered application that helps you interact with your documents using natural language. Upload your documents and ask questions to get relevant answers based on their content.
 
-Open two PowerShell terminals in the project root (`D:\AI-Knowledge-Assistant`).
+Instead of manually searching through long documents, you can simply ask a question and get the information you need.
 
-Install dependencies once:
+## Features
 
-```powershell
-python -m pip install -r requirements.txt
+- **Document Upload:** Upload PDF, DOCX, and TXT files.
+- **Automatic Text Extraction:** Extracts text from uploaded documents.
+- **Document Chunking:** Splits large documents into smaller sections for efficient processing.
+- **Semantic Search:** Finds relevant information based on the meaning of your question.
+- **AI-Powered Answers:** Uses the Groq API to generate answers from retrieved document content.
+- **Source References:** Displays the document sources used to answer questions.
+- **Multiple Document Support:** Search and retrieve information across uploaded documents.
+- **Conversation Context:** Uses recent questions to support follow-up queries.
+- **Fallback Answers:** Provides relevant document passages when the AI answer service is unavailable.
+- **Document Management:** View, upload, re-index, and delete documents.
+
+## How It Works
+
+The application uses Retrieval-Augmented Generation (RAG) to answer questions from uploaded documents.
+
+1. Upload your documents.
+2. The application extracts text and divides it into smaller chunks.
+3. Sentence Transformers converts the chunks into numerical embeddings.
+4. FAISS stores the embeddings and retrieves relevant document sections.
+5. The retrieved information is sent to the Groq API.
+6. The application generates an answer and displays its relevant sources.
+
+## Technologies Used
+
+| Component | Technology |
+|---|---|
+| Frontend | Streamlit |
+| Backend | FastAPI |
+| Programming Language | Python |
+| Embedding Model | Sentence Transformers (`all-MiniLM-L6-v2`) |
+| Vector Search | FAISS |
+| AI Answer Generation | Groq API |
+| Document Processing | PyPDF, python-docx |
+| Configuration | python-dotenv |
+
+## Project Structure
+
+```text
+AI-Knowledge-Assistant/
+│
+├── ai/                 # AI answer generation services
+├── backend/            # FastAPI backend
+├── config/             # Application settings
+├── document_ai/        # Document processing and indexing
+├── embeddings/         # Embedding generation
+├── frontend/           # Streamlit user interface
+├── rag/                # RAG pipeline
+├── uploads/             # Uploaded documents
+├── utils/               # Utility functions
+├── vector_data/         # FAISS index and document chunks
+│
+├── tests/               # Application tests
+├── requirements.txt     # Project dependencies
+├── render.yaml          # Render deployment configuration
+└── README.md
 ```
 
-Documents are split into overlapping, paragraph-aware 1,000-character chunks
-(200 characters of overlap), embedded with the Hugging Face Inference Providers
-`BAAI/bge-small-en-v1.5` embedding API, and stored in FAISS. This avoids loading
-a local ML model or PyTorch in the backend. The same hosted model embeds document
-chunks and questions. Answers are generated through the Hugging Face Hub
-Inference API using only retrieved document passages; each answer includes its
-source passages. The retrieval score cutoff defaults to `0.45` for this
-embedding model; `RAG_MIN_SCORE` can override it for a different corpus.
+## Getting Started
 
-After switching from SentenceTransformer embeddings, the existing FAISS index
-is not used: its `chunks.json` has no embedding identity, so the backend starts
-without loading that index until all uploaded documents are re-indexed. The
-re-index operation rebuilds `vector_data/index.faiss` and
-`vector_data/chunks.json` with the new embedding API.
+### Prerequisites
 
-Configure the Hugging Face Hub token used by the LLM:
+Install the following before running the application:
 
-```powershell
-Copy-Item .env.example .env
+- Python 3.10 or later
+- Git
+- A Groq API key
+
+### 1. Clone the Repository
+
+```bash
+git clone https://github.com/YOUR-USERNAME/YOUR-REPOSITORY.git
 ```
 
-Edit `.env` and set `HF_TOKEN` to a Hugging Face access token permitted to use
-the Inference Providers for both `BAAI/bge-small-en-v1.5` embeddings and the
-configured chat model. No separate embedding token is required. Provider access
-or usage may be subject to your Hugging Face account's available credits.
-The default chat model is `openai/gpt-oss-120b`; set `AI_MODEL` to another
-chat-completion model available to your account if needed. Do not commit `.env`.
+Move into the project directory:
 
-In the first terminal, start the API:
-
-```powershell
-uvicorn backend.main:app --host 0.0.0.0 --port 8000 --reload
+```bash
+cd AI-Knowledge-Assistant
 ```
 
-In the second terminal, start Streamlit:
+Replace the repository URL with your actual GitHub repository URL.
 
-```powershell
-streamlit run frontend/app.py
+### 2. Create a Virtual Environment
+
+```bash
+python -m venv venv
 ```
 
-Open <http://localhost:8501>. The API health endpoint is
-<http://127.0.0.1:8000/health>.
-
-### Rebuild and verify the knowledge base locally
-
-In PowerShell, once the API is running, rebuild the full index from the
-documents already in `uploads` (the endpoint rebuilds every supported file):
-
-```powershell
-curl.exe -X POST "http://127.0.0.1:8000/documents/TASK%203%20REPORT.pdf/reindex"
-```
-
-To upload an additional local document (replace the path with a supported
-PDF, DOCX, or TXT file):
-
-```powershell
-curl.exe -F "file=@.\path\to\document.pdf" http://127.0.0.1:8000/upload
-```
-
-Re-index the uploaded file (which rebuilds the complete index), then inspect
-retrieval and returned source names:
-
-```powershell
-curl.exe http://127.0.0.1:8000/health
-curl.exe -X POST "http://127.0.0.1:8000/documents/document.pdf/reindex"
-curl.exe http://127.0.0.1:8000/documents
-
-$body = @{ question = "What happened in Task 3?" } | ConvertTo-Json -Compress
-Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8000/ask" -ContentType "application/json" -Body $body
-
-$body = @{ question = "What happened in Task 4?" } | ConvertTo-Json -Compress
-Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8000/ask" -ContentType "application/json" -Body $body
-
-$body = @{
-    question = "Compare both documents"
-    recent_questions = @("Tell me about Task 3 report", "Tell me about Task 4 report")
-} | ConvertTo-Json -Compress
-Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8000/ask" -ContentType "application/json" -Body $body
-
-$body = @{ question = "What documents are uploaded?" } | ConvertTo-Json -Compress
-Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8000/ask" -ContentType "application/json" -Body $body
-
-$body = @{ question = "What is the capital of Atlantis?" } | ConvertTo-Json -Compress
-Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:8000/ask" -ContentType "application/json" -Body $body
-```
-
-For the Task 3, Task 4, multi-document, inventory, and out-of-scope requests,
-the answer and `sources` should reflect the indexed documents; inventory and
-out-of-scope responses do not require an LLM answer call.
-
-If the commands are not found, activate the project virtual environment in
-each terminal before running them:
+Activate it on Windows:
 
 ```powershell
 .\venv\Scripts\Activate.ps1
 ```
 
-## Deployment configuration
+### 3. Install Dependencies
 
-This repository includes a Render Blueprint in [render.yaml](./render.yaml).
-Create a new Blueprint from the GitHub repository and Render will provision
-the FastAPI backend and Streamlit frontend as separate free web services.
-During initial setup, provide `HF_TOKEN` securely in Render's prompt; do not
-put the token in the Blueprint or commit it to the repository. The frontend
-gets the backend hostname from the Blueprint.
-`HF_TOKEN` is used for both embeddings and answer generation; no other
-embedding-specific environment variable is required. The backend's startup
-does not download a model. After documents are uploaded, call the re-index
-endpoint for one uploaded filename to rebuild the full FAISS index before
-asking document-content questions.
+```bash
+python -m pip install -r requirements.txt
+```
 
-### Host the UI on Streamlit Community Cloud
+### 4. Configure Environment Variables
 
-The Streamlit UI can instead be hosted on Streamlit Community Cloud while the
-FastAPI backend remains on Render:
+Create a `.env` file using the example configuration:
 
-1. Deploy the FastAPI service from the Render Blueprint and wait for its
-   `/health` endpoint to respond successfully.
-2. In Streamlit Community Cloud, create an app from this repository's `main`
-   branch and set the app file to `frontend/app.py`.
-3. In the app's **Settings → Secrets**, set the backend URL:
+```powershell
+Copy-Item .env.example .env
+```
 
-   ```toml
-   API_URL = "https://ai-knowledge-assistant-api-npde.onrender.com"
-   ```
+Add your Groq API key to `.env`:
 
-   `API_URL` is not a credential, but Streamlit Secrets provides a convenient
-   way to configure it. The app also accepts `API_URL` from the environment;
-   local development continues to use `.env`.
-4. Streamlit Cloud installs the UI-only dependencies from
-   [frontend/requirements.txt](./frontend/requirements.txt). The backend's
-   dependencies remain in the root `requirements.txt` for Render.
+```env
+GROQ_API_KEY=your_groq_api_key
+GROQ_MODEL=openai/gpt-oss-120b
 
-The Streamlit UI depends on the Render API being reachable. Free Render
-services can spin down when idle, so the first request may take time. Uploaded
-documents and the FAISS index are stored by the backend and can be lost when
-its ephemeral storage is cleared; re-upload and index documents afterward.
+RAG_TOP_K=8
+RAG_MIN_SCORE=0.12
+
+API_URL=http://127.0.0.1:8000
+```
+
+Get your API key from [Groq Console](https://console.groq.com/).
+
+**Important:** Never share your API key or upload your `.env` file to GitHub.
+
+### 5. Start the Backend
+
+Open the first terminal and run:
+
+```bash
+uvicorn backend.main:app --host 0.0.0.0 --port 8000 --reload
+```
+
+The backend will run at:
+
+http://127.0.0.1:8000
+
+### 6. Start the Frontend
+
+Open another terminal, activate the virtual environment, and run:
+
+```bash
+streamlit run frontend/app.py
+```
+
+Open the application in your browser:
+
+http://localhost:8501
+
+You can now upload documents and start asking questions!
+
+## Deployment
+
+The project includes a `render.yaml` file for deployment using Render.
+
+The application is configured with two services:
+
+- **Backend:** FastAPI application.
+- **Frontend:** Streamlit application.
+
+### Deployment Steps
+
+1. Push your project to GitHub.
+2. Log in to [Render](https://render.com/).
+3. Create a new Blueprint and connect your GitHub repository.
+4. Render reads the `render.yaml` file and creates the configured services.
+5. Add your `GROQ_API_KEY` securely to the backend environment variables.
+6. Deploy both services.
+7. Open the frontend service URL and start using the application.
+
+The frontend connects to the backend using the backend URL configured in the Render Blueprint.
+
+### Deployment Notes
+
+- Free hosting services may temporarily sleep after inactivity.
+- The first request after inactivity may take longer.
+- Uploaded documents and FAISS indexes are stored locally by default.
+- Free hosting storage may be cleared after restarts or redeployments.
+- For permanent document storage, configure persistent disk or external storage.
+
+## Running Tests
+
+To run the project test suite:
+
+```bash
+python -m pytest -v
+```
+
+## Future Improvements
+
+- Support for additional document formats.
+- Improved document retrieval and ranking.
+- Persistent cloud document storage.
+- User authentication and access control.
+- Enhanced conversation history and document organization.
+
+## License
+
+Add your chosen open-source license here if you intend to distribute the project under one.
+
+---
+
+**AI Knowledge Assistant — Making document search and understanding easier with AI.**

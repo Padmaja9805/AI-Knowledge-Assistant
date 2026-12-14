@@ -1,5 +1,6 @@
+
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 
@@ -50,6 +51,7 @@ def chunk(source, chunk_id=0, text="Evidence from this document."):
 
 
 class RAGPipelineTests(unittest.TestCase):
+
     def make_pipeline(self, chunks, answer="Grounded answer."):
         llm = FakeLLM(answer)
         pipeline = RAGPipeline(
@@ -155,47 +157,49 @@ class RAGPipelineTests(unittest.TestCase):
         self.assertEqual(result["sources"], [])
         self.assertEqual(llm.prompts, [])
 
-    def test_embedder_returns_normalized_float32_vectors(self):
-        class FakeEmbeddingClient:
-            def feature_extraction(self, texts, model, normalize):
-                if isinstance(texts, str):
-                    texts = [texts]
-                return np.tile([3.0, 4.0] + [0.0] * 382, (len(texts), 1))
-
-        embedder = Embedder(client=FakeEmbeddingClient())
+    def test_embedder_returns_normalized_deterministic_vectors(self):
+        embedder = Embedder()
         vector = embedder.embed("A document passage.")
 
         self.assertEqual(vector.shape, (384,))
         self.assertEqual(vector.dtype, np.float32)
-        self.assertAlmostEqual(float(np.linalg.norm(vector)), 1.0)
+        self.assertAlmostEqual(float(np.linalg.norm(vector)), 1.0, places=6)
 
-    def test_embedder_batches_inputs_and_uses_same_model(self):
-        class FakeEmbeddingClient:
-            def __init__(self):
-                self.calls = []
+        np.testing.assert_array_equal(
+            vector,
+            embedder.embed("A document passage."),
+        )
 
-            def feature_extraction(self, texts, model, normalize):
-                self.calls.append((len(texts), model, normalize))
-                return np.tile([1.0] + [0.0] * 383, (len(texts), 1))
-
-        client = FakeEmbeddingClient()
-        embedder = Embedder(client=client)
+    def test_embedder_batches_locally_without_external_provider(self):
+        embedder = Embedder()
         vectors = embedder.embed_many(["same input"] * 33)
 
         self.assertEqual(vectors.shape, (33, 384))
         self.assertEqual(vectors.dtype, np.float32)
-        self.assertEqual(
-            client.calls,
-            [
-                (32, "BAAI/bge-small-en-v1.5", True),
-                (1, "BAAI/bge-small-en-v1.5", True),
-            ],
+
+        for vector in vectors:
+            self.assertAlmostEqual(
+                float(np.linalg.norm(vector)),
+                1.0,
+                places=5,
+            )
+
+    def test_answer_returns_matching_passages_if_hosted_model_fails(self):
+        pipeline, _ = self.make_pipeline([
+            chunk(
+                "exercise.txt",
+                text="Kali Linux and Metasploitable machines were used in the exercise.",
+            ),
+        ])
+        pipeline.llm.generate = Mock(
+            side_effect=RuntimeError("Inference provider quota exhausted.")
         )
 
-    def test_embedder_reports_missing_hugging_face_token(self):
-        with patch("embeddings.embedder.settings.HF_TOKEN", None):
-            with self.assertRaisesRegex(RuntimeError, "HF_TOKEN"):
-                Embedder().embed("A document passage.")
+        result = pipeline.answer("What machines were used in the exercise?")
+
+        self.assertIn("hosted answer service is unavailable", result["answer"])
+        self.assertIn("Kali Linux and Metasploitable", result["answer"])
+        self.assertEqual(result["sources"][0]["source"], "exercise.txt")
 
     def test_source_metadata_contains_similarity_and_excerpt(self):
         pipeline, _ = self.make_pipeline([
