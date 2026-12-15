@@ -11,8 +11,9 @@ VECTOR_FOLDER = "vector_data"
 
 class DocumentIndexer:
 
-    def __init__(self, embedder=None):
+    def __init__(self, embedder=None, vector_folder=None):
         self.embedder = embedder
+        self.vector_folder = Path(vector_folder or VECTOR_FOLDER)
 
     def prepare_document(
         self,
@@ -54,13 +55,8 @@ class DocumentIndexer:
         file_path,
         source
     ):
-        index_file = Path(
-            VECTOR_FOLDER
-        ) / "index.faiss"
-
-        chunks_file = Path(
-            VECTOR_FOLDER
-        ) / "chunks.json"
+        index_file = self.vector_folder / "index.faiss"
+        chunks_file = self.vector_folder / "chunks.json"
 
 
         # ------------------------------------------
@@ -75,7 +71,7 @@ class DocumentIndexer:
 
         if index_file.exists():
             store = FAISSVectorStore.load(
-                VECTOR_FOLDER
+                str(self.vector_folder)
             )
         else:
             store = FAISSVectorStore.create()
@@ -100,7 +96,7 @@ class DocumentIndexer:
         # ------------------------------------------
 
         store.save(
-            VECTOR_FOLDER
+            str(self.vector_folder)
         )
 
 

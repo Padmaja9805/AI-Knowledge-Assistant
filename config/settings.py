@@ -10,13 +10,20 @@ class Settings:
 
     GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 
+    JWT_SECRET_KEY = os.getenv("JWT_SECRET_KEY")
+
+    USER_DATABASE_PATH = os.getenv(
+        "USER_DATABASE_PATH",
+        "storage/users.sqlite3",
+    )
+
     GROQ_MODEL = os.getenv(
         "GROQ_MODEL",
         "openai/gpt-oss-120b"
     )
 
     MAX_TOKENS = int(
-        os.getenv("MAX_TOKENS", "512")
+        os.getenv("MAX_TOKENS", "2048")
     )
 
     TEMPERATURE = float(

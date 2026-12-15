@@ -4,6 +4,7 @@ from urllib.parse import quote
 import os
 import time
 from dotenv import load_dotenv
+from auth_errors import auth_error_message
 
 # ============================================================
 # CONFIG
@@ -317,10 +318,20 @@ if "backend_documents" not in st.session_state:
 if "backend_documents_checked_at" not in st.session_state:
     st.session_state.backend_documents_checked_at = 0.0
 
+if "auth_token" not in st.session_state:
+    st.session_state.auth_token = None
+
+if "auth_email" not in st.session_state:
+    st.session_state.auth_email = None
 
 # ============================================================
 # API HELPERS
 # ============================================================
+
+def auth_headers():
+    token = st.session_state.auth_token
+    return {"Authorization": f"Bearer {token}"} if token else {}
+
 
 def backend_health(timeout=8):
     try:
@@ -343,6 +354,7 @@ def get_documents(timeout=5):
     try:
         response = requests.get(
             f"{API_URL}/documents",
+            headers=auth_headers(),
             timeout=timeout
         )
 
@@ -370,9 +382,9 @@ def get_documents(timeout=5):
         )
         return None
 
-    except requests.RequestException as error:
+    except requests.RequestException:
         st.session_state.documents_error = (
-            f"Could not connect to the backend: {error}"
+            "Cannot reach the backend. Check that it is running and retry."
         )
         return None
 
@@ -382,35 +394,13 @@ def render_backend_status():
     health = backend_health(timeout=3)
     st.session_state.backend_health_data = health
 
-    st.caption("SYSTEM STATUS")
-
     if health is None:
-        st.warning(
-            "Backend is waking up or unavailable. Checking again automatically.",
-            icon="⚠️"
-        )
-        st.caption(f"API: {API_URL}")
+        st.caption("Backend unavailable")
         if st.button("Retry connection now", use_container_width=True):
             st.rerun(scope="fragment")
         documents = None
     else:
-        st.success(
-            "Backend connected · local indexing ready",
-            icon="✅"
-        )
-        if not health.get("llm"):
-            st.caption(
-                "Hosted answer generation is not configured; relevant "
-                "document excerpts are still available."
-            )
-        else:
-            st.caption(
-                "If hosted answer generation is unavailable, the app returns "
-                "relevant document excerpts instead."
-            )
-        if not health.get("vector_store"):
-            st.caption("Upload a document to enable document answers.")
-
+        st.caption("Backend connected")
         checked_at = st.session_state.backend_documents_checked_at
         if (
             st.session_state.backend_documents is None
@@ -420,22 +410,13 @@ def render_backend_status():
             st.session_state.backend_documents_checked_at = time.monotonic()
         documents = st.session_state.backend_documents
 
-    st.divider()
-    st.caption("UPLOADED DOCUMENTS")
-    if health is None:
-        st.caption("Documents will appear when the backend connects.")
-    elif documents is None:
-        st.caption("Document list unavailable; retrying shortly.")
-    elif documents:
-        for document in documents:
-            name = (
-                document.get("name", "Unknown document")
-                if isinstance(document, dict)
-                else str(document)
-            )
-            st.caption(f"📄 {name}")
-    else:
-        st.caption("No indexed documents yet.")
+    if health is not None:
+        status = (
+            f"My documents · {len(documents)}"
+            if documents is not None
+            else "My documents · unavailable"
+        )
+        st.caption(status)
 
 
 def upload_document(uploaded_file):
@@ -453,16 +434,14 @@ def upload_document(uploaded_file):
         response = requests.post(
             f"{API_URL}/upload",
             files=files,
+            headers=auth_headers(),
             timeout=300
         )
 
         return response
 
-    except requests.RequestException as error:
-
-        st.error(
-            f"Could not connect to backend: {error}"
-        )
+    except requests.RequestException:
+        st.error("Cannot reach the backend. Check that it is running and retry.")
 
         return None
 
@@ -478,6 +457,7 @@ def delete_document(filename):
 
         response = requests.delete(
             f"{API_URL}/documents/{encoded_filename}",
+            headers=auth_headers(),
             timeout=30
         )
 
@@ -499,6 +479,7 @@ def reindex_document(filename):
 
         response = requests.post(
             f"{API_URL}/documents/{encoded_filename}/reindex",
+            headers=auth_headers(),
             timeout=60
         )
 
@@ -519,6 +500,7 @@ def ask_backend(question, recent_questions=None):
                 "question": question,
                 "recent_questions": recent_questions or [],
             },
+            headers=auth_headers(),
             timeout=120
         )
 
@@ -528,7 +510,7 @@ def ask_backend(question, recent_questions=None):
         try:
             error = response.json()
 
-        except Exception:
+        except ValueError:
             error = response.text
 
         return {
@@ -536,28 +518,11 @@ def ask_backend(question, recent_questions=None):
             "status_code": response.status_code
         }
 
-    except requests.RequestException as error:
+    except requests.RequestException:
 
         return {
-            "error": str(error)
+            "error": "Cannot reach the backend. Check that it is running and retry."
         }
-
-
-def render_sources(sources):
-    if not sources:
-        return
-
-    with st.expander(f"Sources and retrieved passages ({len(sources)})"):
-        for source in sources:
-            filename = source.get("source", "Unknown document")
-            chunk_id = source.get("chunk_id", "Unknown")
-            score = source.get("score")
-            title = f"{filename} · Chunk {chunk_id}"
-            if isinstance(score, (int, float)):
-                title += f" · Relevance {score:.0%}"
-            st.markdown(f"**{title}**")
-            if source.get("text"):
-                st.caption(source["text"])
 
 
 def response_error(response):
@@ -568,6 +533,73 @@ def response_error(response):
         return payload
     except ValueError:
         return response.text or f"Request failed ({response.status_code})."
+
+
+if not st.session_state.auth_token:
+    st.markdown(
+        """
+        <div class="hero-card">
+            <div class="hero-eyebrow">AI Knowledge Assistant</div>
+            <div class="hero-title">Your documents.<br>Your private workspace.</div>
+            <p class="hero-copy">Sign in to ask questions about your own files.</p>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+    auth_mode = st.radio(
+        "Account",
+        ["Sign in", "Create account"],
+        horizontal=True,
+    )
+    with st.container(border=True):
+        with st.form("account_form"):
+            email = st.text_input("Email", placeholder="name@example.com")
+            password = st.text_input(
+                "Password",
+                type="password",
+                help=(
+                    "Use at least 10 characters."
+                    if auth_mode == "Create account"
+                    else None
+                ),
+            )
+            account_submitted = st.form_submit_button(
+                auth_mode,
+                type="primary",
+                use_container_width=True,
+            )
+
+        if account_submitted:
+            endpoint = "register" if auth_mode == "Create account" else "login"
+            try:
+                response = requests.post(
+                    f"{API_URL}/auth/{endpoint}",
+                    json={"email": email, "password": password},
+                    timeout=15,
+                )
+                if response.status_code in (200, 201):
+                    account = response.json()
+                    st.session_state.auth_token = account["access_token"]
+                    st.session_state.auth_email = account["email"]
+                    st.session_state.messages = []
+                    st.rerun()
+                else:
+                    try:
+                        payload = response.json()
+                    except ValueError:
+                        payload = None
+                    st.error(
+                        auth_error_message(
+                            response.status_code,
+                            payload,
+                            response.text,
+                        )
+                    )
+            except requests.RequestException:
+                st.error("Cannot reach the backend. Check that it is running and retry.")
+            except (ValueError, KeyError):
+                st.error("The backend returned an invalid sign-in response.")
+    st.stop()
 
 
 
@@ -581,12 +613,16 @@ with st.sidebar:
     # BRAND
     # --------------------------------------------------------
 
-    st.title("✦ Knowledge AI")
-
-    st.caption(
-        "Your private workspace for knowledge"
-    )
-
+    st.title("Knowledge Assistant")
+    st.caption(st.session_state.auth_email)
+    if st.button("Sign out", use_container_width=True):
+        st.session_state.auth_token = None
+        st.session_state.auth_email = None
+        st.session_state.messages = []
+        st.session_state.documents = []
+        st.session_state.backend_documents = None
+        st.session_state.backend_documents_checked_at = 0.0
+        st.rerun()
     st.divider()
 
     # --------------------------------------------------------
@@ -606,14 +642,9 @@ with st.sidebar:
     # NAVIGATION
     # --------------------------------------------------------
 
-    st.caption("WORKSPACE")
-
     page = st.radio(
-        "Navigation",
-        [
-            "Chat",
-            "Documents"
-        ],
+        "Workspace",
+        ["Chat", "Documents"],
         label_visibility="collapsed"
     )
 
@@ -621,7 +652,6 @@ with st.sidebar:
     # SYSTEM STATUS
     # --------------------------------------------------------
 
-    st.caption("APPEARANCE")
     st.toggle(
         "Dark mode",
         key="dark_mode",
@@ -629,16 +659,6 @@ with st.sidebar:
     )
 
     render_backend_status()
-
-    st.divider()
-
-    st.caption(
-        "AI Knowledge Assistant"
-    )
-
-    st.caption(
-        "Document-grounded RAG"
-    )
 
 
 # ============================================================
@@ -654,9 +674,9 @@ if page == "Chat":
     st.markdown(
         """
         <div class="hero-card">
-            <div class="hero-eyebrow">Your knowledge, in conversation</div>
-            <div class="hero-title">Ask better questions.<br>Find clear answers.</div>
-            <p class="hero-copy">Explore your uploaded reports and notes with answers grounded in your documents, with sources attached.</p>
+            <div class="hero-eyebrow">Private document assistant</div>
+            <div class="hero-title">Ask your documents.</div>
+            <p class="hero-copy">Get clear explanations grounded in your documents, with helpful context clearly separated.</p>
         </div>
         """,
         unsafe_allow_html=True
@@ -668,96 +688,19 @@ if page == "Chat":
 
     if not st.session_state.messages:
 
-        st.write("")
-
-        st.markdown('<div class="section-kicker">Get started</div>', unsafe_allow_html=True)
-        st.subheader("What would you like to find?")
-        st.caption("Ask a question about your documents, or add a document to build your knowledge base.")
-
-        st.write("")
-
-        # ----------------------------------------------------
-        # CAPABILITIES
-        # ----------------------------------------------------
-
-        col1, col2, col3 = st.columns(3)
-
-        with col1:
-            st.markdown("### 📚 Explore")
-
-            st.caption(
-                "Find key details across your uploaded files."
-            )
-
-        with col2:
-            st.markdown("### 🎯 Get grounded answers")
-
-            st.caption(
-                "Answers include the document chunks they came from."
-            )
-
-        with col3:
-            st.markdown("### ✨ Keep it simple")
-
-            st.caption(
-                "Ask naturally about topics, sections, or facts."
-            )
-
-        st.write("")
-
+        st.subheader("Start with a question")
+        st.caption("Answers explain your documents and add clearly labeled background context when useful.")
         prompt_cols = st.columns(3)
         suggested_prompts = [
-            "Summarize my uploaded documents",
-            "What are the key topics?",
-            "Find important dates and numbers"
+            "Summarize my documents",
+            "What are the most important points?",
+            "What topics in my documents should I review?",
         ]
         for prompt_col, prompt in zip(prompt_cols, suggested_prompts):
             with prompt_col:
                 if st.button(prompt, use_container_width=True):
                     st.session_state.suggested_question = prompt
                     st.rerun()
-
-        # ----------------------------------------------------
-        # WHAT CAN I DO?
-        # ----------------------------------------------------
-
-        with st.expander("What can I do?"):
-
-            capability_col1, capability_col2 = (
-                st.columns(2)
-            )
-
-            with capability_col1:
-
-                st.markdown("### 📚 Documents")
-
-                st.write(
-                    """
-                    • Ask questions about uploaded documents
-
-                    • Summarize documents
-
-                    • Find specific information
-
-                    • Extract important facts
-
-                    • Compare information
-                    """
-                )
-
-            with capability_col2:
-
-                st.markdown("### ⚡ Assistant")
-
-                st.write(
-                    """
-                    • Answer from uploaded documents
-
-                    • Show source passages
-
-                    • Say when documents do not contain an answer
-                    """
-                )
 
     # --------------------------------------------------------
     # CHAT HISTORY
@@ -768,12 +711,7 @@ if page == "Chat":
         role = message["role"]
 
         with st.chat_message(role):
-
-            st.markdown(
-                message["content"]
-            )
-
-            render_sources(message.get("sources", []))
+            st.markdown(message["content"])
 
     # --------------------------------------------------------
     # CHAT COMPOSER
@@ -784,7 +722,7 @@ if page == "Chat":
         with input_col:
             question = st.text_input(
                 "Message",
-                placeholder="Ask anything about your knowledge base...",
+                placeholder="Ask a question about your documents...",
                 label_visibility="collapsed"
             )
         with send_col:
@@ -853,12 +791,7 @@ if page == "Chat":
             # ------------------------------------------------
 
             if not result:
-
-                answer = (
-                    "I couldn't connect to the backend."
-                )
-
-                sources = []
+                answer = "I couldn't connect to the backend."
 
             elif "error" in result:
 
@@ -873,8 +806,6 @@ if page == "Chat":
                 else:
                     answer = str(error_detail)
 
-                sources = []
-
                 st.error(
                     answer
                 )
@@ -886,17 +817,11 @@ if page == "Chat":
                     "No answer was returned."
                 )
 
-                sources = result.get(
-                    "sources",
-                    []
-                )
-
             # ------------------------------------------------
             # ANSWER
             # ------------------------------------------------
 
             st.markdown(answer)
-            render_sources(sources)
 
         # ----------------------------------------------------
         # SAVE ASSISTANT MESSAGE
@@ -906,7 +831,6 @@ if page == "Chat":
             {
                 "role": "assistant",
                 "content": answer,
-                "sources": sources
             }
         )
 
@@ -923,17 +847,8 @@ elif page == "Documents":
     # HEADER
     # --------------------------------------------------------
 
-    st.markdown('<div class="section-kicker">Your library</div>', unsafe_allow_html=True)
     st.title("Documents")
-
-    st.caption(
-        "Upload and manage the documents your assistant "
-        "uses to answer questions."
-    )
-
-    st.write("")
-
-    st.divider()
+    st.caption("Your files are private to your account.")
 
     # --------------------------------------------------------
     # DOCUMENT LIST
@@ -951,19 +866,17 @@ elif page == "Documents":
         st.success(st.session_state.upload_notice)
         st.session_state.upload_notice = None
 
-    upload_col, tip_col = st.columns([1.6, 1])
+    with st.container():
 
-    with upload_col:
         with st.container(border=True):
-            st.markdown('<div class="section-kicker">Add documents</div>', unsafe_allow_html=True)
-            st.subheader("Build your knowledge base")
-            st.caption("Choose a PDF, Word document, or plain-text file. We’ll extract and index its content for search.")
+            st.subheader("Add documents")
+            st.caption("PDF, DOCX, or TXT · 20 MB maximum")
 
             uploaded_file = st.file_uploader(
                 "Drop a file here or browse",
                 type=["pdf", "docx", "txt"],
                 key=f"document_upload_{st.session_state.upload_widget_version}",
-                help="Supported formats: PDF, DOCX, TXT"
+                help="Documents are stored in your private workspace."
             )
 
             if uploaded_file:
@@ -976,11 +889,11 @@ elif page == "Documents":
                     use_container_width=True,
                     key="upload_and_index"
                 ):
-                    with st.spinner("Uploading, extracting text, and building the search index..."):
+                    with st.spinner("Uploading and indexing..."):
                         response = upload_document(uploaded_file)
 
                     if response is None:
-                        st.error("Upload failed. Check that the backend is running and try again.")
+                        st.error(                        "Upload failed. Check the file and backend, then try again.")
                     elif response.status_code in (200, 201):
                         try:
                             response_data = response.json()
@@ -996,29 +909,15 @@ elif page == "Documents":
                         st.session_state.upload_notice = (
                             f"{uploaded_file.name} was uploaded and indexed{chunk_text}."
                         )
+                        st.session_state.backend_documents = None
                         st.session_state.upload_widget_version += 1
                         st.rerun()
                     elif response.status_code == 409:
-                        st.warning("That file is already in your knowledge base.")
+                        st.warning("That file is already in your library.")
                     else:
                         st.error(f"Upload failed: {response_error(response)}")
 
-    with tip_col:
-        with st.container(border=True):
-            st.markdown('<div class="section-kicker">How it works</div>', unsafe_allow_html=True)
-            st.subheader("From file to answer")
-            st.markdown(
-                """
-                1. **Choose** a PDF, DOCX, or TXT file.
-                2. **Upload and index** it once.
-                3. **Ask questions** in Chat and check the cited sources.
-                """
-            )
-            st.caption("The document becomes available to search after indexing finishes.")
-
-    st.write("")
-    st.markdown('<div class="section-kicker">Your library</div>', unsafe_allow_html=True)
-    st.subheader(f"Your files · {document_count}")
+    st.subheader(f"My files · {document_count}")
 
     if not documents and not st.session_state.documents_error:
 
@@ -1116,7 +1015,6 @@ elif page == "Documents":
                 with middle:
 
                     st.write("")
-
                     st.success(
                         "Indexed",
                         icon="✅"
@@ -1212,6 +1110,7 @@ elif page == "Documents":
                                 )
 
                                 st.session_state.messages = []
+                                st.session_state.backend_documents = None
 
                                 st.rerun()
 
@@ -1225,15 +1124,3 @@ elif page == "Documents":
                                 st.error(f"Could not delete document: {detail}", icon="❌")
 
             st.write("")
-
-
-# ============================================================
-# FOOTER
-# ============================================================
-
-st.divider()
-
-st.caption(
-    "AI Knowledge Assistant · RAG-powered · "
-    "Built with FastAPI + Streamlit"
-)

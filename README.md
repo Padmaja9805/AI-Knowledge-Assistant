@@ -7,14 +7,14 @@ Instead of manually searching through long documents, you can simply ask a quest
 ## Features
 
 - **Document Upload:** Upload PDF, DOCX, and TXT files.
+- **Private Accounts:** Register or sign in with an email and password. Each account has its own files and search index.
 - **Automatic Text Extraction:** Extracts text from uploaded documents.
 - **Document Chunking:** Splits large documents into smaller sections for efficient processing.
 - **Semantic Search:** Finds relevant information based on the meaning of your question.
-- **AI-Powered Answers:** Uses the Groq API to generate answers from retrieved document content.
-- **Source References:** Displays the document sources used to answer questions.
+- **AI-Powered Answers:** Synthesizes document evidence in original wording, identifies missing evidence, and adds clearly labeled general context when it helps.
 - **Multiple Document Support:** Search and retrieve information across uploaded documents.
 - **Conversation Context:** Uses recent questions to support follow-up queries.
-- **Fallback Answers:** Provides relevant document passages when the AI answer service is unavailable.
+- **Fallback Answers:** Returns one relevant statement when the AI answer service is unavailable.
 - **Document Management:** View, upload, re-index, and delete documents.
 
 ## How It Works
@@ -23,10 +23,15 @@ The application uses Retrieval-Augmented Generation (RAG) to answer questions fr
 
 1. Upload your documents.
 2. The application extracts text and divides it into smaller chunks.
-3. Sentence Transformers converts the chunks into numerical embeddings.
+3. FastEmbed converts the chunks into numerical embeddings.
 4. FAISS stores the embeddings and retrieves relevant document sections.
 5. The retrieved information is sent to the Groq API.
-6. The application generates an answer and displays its relevant sources.
+6. The application improves the answer's clarity without exposing retrieved passages in the interface or API response.
+
+Accounts are stored in SQLite with salted password hashes. An expiring signed
+access token is required for all document and search endpoints.
+Uploads and vector indexes are stored in separate directories for each account;
+legacy files in the original shared folders are not exposed to signed-in users.
 
 ## Technologies Used
 
@@ -35,7 +40,7 @@ The application uses Retrieval-Augmented Generation (RAG) to answer questions fr
 | Frontend | Streamlit |
 | Backend | FastAPI |
 | Programming Language | Python |
-| Embedding Model | Sentence Transformers (`all-MiniLM-L6-v2`) |
+| Embedding Model | FastEmbed (`BAAI/bge-small-en-v1.5`) |
 | Vector Search | FAISS |
 | AI Answer Generation | Groq API |
 | Document Processing | PyPDF, python-docx |
@@ -53,9 +58,10 @@ AI-Knowledge-Assistant/
 ├── embeddings/         # Embedding generation
 ├── frontend/           # Streamlit user interface
 ├── rag/                # RAG pipeline
-├── uploads/             # Uploaded documents
+├── uploads/             # Per-account uploaded documents
 ├── utils/               # Utility functions
-├── vector_data/         # FAISS index and document chunks
+├── vector_data/         # Per-account FAISS indexes and document chunks
+├── storage/             # SQLite account database
 │
 ├── tests/               # Application tests
 ├── requirements.txt     # Project dependencies
@@ -113,14 +119,23 @@ Create a `.env` file using the example configuration:
 Copy-Item .env.example .env
 ```
 
-Add your Groq API key to `.env`:
+Add a Groq API key and a unique JWT signing secret to `.env`. Generate a
+signing secret in PowerShell with:
+
+```powershell
+python -c "import secrets; print(secrets.token_urlsafe(48))"
+```
+
+Then configure:
 
 ```env
 GROQ_API_KEY=your_groq_api_key
 GROQ_MODEL=openai/gpt-oss-120b
+JWT_SECRET_KEY=paste_the_generated_secret_here
 
 RAG_TOP_K=8
 RAG_MIN_SCORE=0.12
+MAX_TOKENS=2048
 
 API_URL=http://127.0.0.1:8000
 ```
@@ -153,7 +168,9 @@ Open the application in your browser:
 
 http://localhost:8501
 
-You can now upload documents and start asking questions!
+Create an account in the app, upload your documents (up to 20 MB each), and
+start asking questions. The Documents page can also create a summary, key
+points, and review questions from your files.
 
 ## Deployment
 
@@ -170,7 +187,8 @@ The application is configured with two services:
 2. Log in to [Render](https://render.com/).
 3. Create a new Blueprint and connect your GitHub repository.
 4. Render reads the `render.yaml` file and creates the configured services.
-5. Add your `GROQ_API_KEY` securely to the backend environment variables.
+5. Add `GROQ_API_KEY` and a unique `JWT_SECRET_KEY` (at least 32 characters)
+   securely to the backend environment variables.
 6. Deploy both services.
 7. Open the frontend service URL and start using the application.
 
@@ -180,9 +198,11 @@ The frontend connects to the backend using the backend URL configured in the Ren
 
 - Free hosting services may temporarily sleep after inactivity.
 - The first request after inactivity may take longer.
-- Uploaded documents and FAISS indexes are stored locally by default.
+- Uploaded documents, FAISS indexes, and the account database are stored locally
+  by default and must use persistent storage in production.
 - Free hosting storage may be cleared after restarts or redeployments.
-- For permanent document storage, configure persistent disk or external storage.
+- Configure persistent storage for `uploads/`, `vector_data/`, and
+  `storage/users.sqlite3` before serving real users. Use HTTPS in production.
 
 ## Running Tests
 
@@ -191,14 +211,6 @@ To run the project test suite:
 ```bash
 python -m pytest -v
 ```
-
-## Future Improvements
-
-- Support for additional document formats.
-- Improved document retrieval and ranking.
-- Persistent cloud document storage.
-- User authentication and access control.
-- Enhanced conversation history and document organization.
 
 ## License
 

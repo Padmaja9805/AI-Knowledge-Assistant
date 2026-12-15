@@ -1,11 +1,20 @@
+from contextlib import asynccontextmanager
 from pathlib import Path
 import shutil
 
-from fastapi import FastAPI, File, HTTPException, UploadFile
-from pydantic import BaseModel, Field
+from fastapi import Depends, FastAPI, File, HTTPException, UploadFile
+from pydantic import BaseModel, Field, field_validator
 
+from backend.auth.dependencies import get_current_user
+from backend.auth.jwt_handler import create_access_token
+from backend.auth.security import hash_password, verify_password
+from backend.database.users import (
+    EMAIL_PATTERN,
+    create_user,
+    get_user_by_email,
+    initialize_database,
+)
 from config.settings import settings
-from document_ai.indexer import DocumentIndexer
 from document_ai.manager import DocumentManager
 from rag.rag_pipeline import RAGPipeline
 from utils.logger import get_logger
@@ -17,23 +26,54 @@ from vector_store.faiss_store import (
 
 logger = get_logger(__name__)
 UPLOAD_FOLDER = Path("uploads")
-UPLOAD_FOLDER.mkdir(exist_ok=True)
+VECTOR_FOLDER = Path("vector_data")
 ALLOWED_EXTENSIONS = {".txt", ".pdf", ".docx"}
+MAX_UPLOAD_BYTES = 20 * 1024 * 1024
+
+
+@asynccontextmanager
+async def lifespan(_app):
+    initialize_database()
+    yield
+
 
 app = FastAPI(
     title="AI Knowledge Assistant",
-    description="Document question answering with retrieval-augmented generation.",
-    version="1.0.0",
+    description="Private, document-grounded question answering.",
+    version="2.0.0",
+    lifespan=lifespan,
 )
 
-document_indexer = DocumentIndexer()
-document_manager = DocumentManager()
-rag_pipeline = RAGPipeline()
+
+class CredentialsRequest(BaseModel):
+    email: str = Field(min_length=3, max_length=254)
+    password: str = Field(min_length=10, max_length=128)
+
+    @field_validator("email")
+    @classmethod
+    def validate_email(cls, value):
+        value = value.strip().lower()
+        if not EMAIL_PATTERN.fullmatch(value):
+            raise ValueError("Enter a valid email address.")
+        return value
 
 
 class QuestionRequest(BaseModel):
     question: str = Field(min_length=1, max_length=5000)
     recent_questions: list[str] = Field(default_factory=list, max_length=8)
+
+
+def _document_manager(user):
+    return DocumentManager(
+        user_id=user["id"],
+        upload_root=UPLOAD_FOLDER,
+        vector_root=VECTOR_FOLDER,
+    )
+
+
+def _user_pipeline(user):
+    manager = _document_manager(user)
+    return RAGPipeline(vector_folder=manager.vector_folder)
 
 
 @app.get("/")
@@ -43,30 +83,82 @@ def home():
 
 @app.get("/health")
 def health():
-    documents = document_manager.list_documents()
     return {
         "status": "healthy",
         "llm": bool(settings.GROQ_API_KEY),
-        "vector_store": rag_pipeline.vector_store is not None,
-        "documents": len(documents),
+    }
+
+
+@app.post("/auth/register")
+def register(request: CredentialsRequest):
+    if not settings.JWT_SECRET_KEY or len(settings.JWT_SECRET_KEY) < 32:
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "Sign-in is not configured. Set a random JWT_SECRET_KEY "
+                "of at least 32 characters and restart the backend."
+            ),
+        )
+
+    user = create_user(request.email, hash_password(request.password))
+    if user is None:
+        raise HTTPException(
+            status_code=409,
+            detail="An account with this email already exists.",
+        )
+    return {
+        "access_token": create_access_token(user["id"]),
+        "token_type": "bearer",
+        "email": user["email"],
+    }
+
+
+@app.post("/auth/login")
+def login(request: CredentialsRequest):
+    if not settings.JWT_SECRET_KEY or len(settings.JWT_SECRET_KEY) < 32:
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "Sign-in is not configured. Set a random JWT_SECRET_KEY "
+                "of at least 32 characters and restart the backend."
+            ),
+        )
+
+    user = get_user_by_email(request.email)
+    if user is None or not verify_password(
+        request.password,
+        user["password_hash"],
+    ):
+        raise HTTPException(
+            status_code=401,
+            detail=(
+                "The email or password is incorrect. "
+                "Please check both and try again."
+            ),
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    return {
+        "access_token": create_access_token(user["id"]),
+        "token_type": "bearer",
+        "email": user["email"],
     }
 
 
 @app.post("/ask")
-def ask_question(request: QuestionRequest):
+def ask_question(
+    request: QuestionRequest,
+    current_user: dict = Depends(get_current_user),
+):
     question = request.question.strip()
     if not question:
         raise HTTPException(status_code=422, detail="Question must not be empty.")
 
     try:
-        result = rag_pipeline.answer(
+        result = _user_pipeline(current_user).answer(
             question,
             recent_questions=request.recent_questions,
         )
-        return {
-            "answer": result["answer"],
-            "sources": result["sources"],
-        }
+        return {"answer": result["answer"]}
     except Exception as error:
         logger.exception("Question answering failed.")
         raise HTTPException(
@@ -76,11 +168,14 @@ def ask_question(request: QuestionRequest):
 
 
 @app.post("/upload")
-def upload_document(file: UploadFile = File(...)):
+def upload_document(
+    file: UploadFile = File(...),
+    current_user: dict = Depends(get_current_user),
+):
     if not file.filename:
         raise HTTPException(status_code=400, detail="No file selected.")
 
-    filename = Path(file.filename).name
+    filename = Path(file.filename.replace("\\", "/")).name
     extension = Path(filename).suffix.lower()
     if extension not in ALLOWED_EXTENSIONS:
         raise HTTPException(
@@ -88,11 +183,21 @@ def upload_document(file: UploadFile = File(...)):
             detail="Unsupported file type. Upload TXT, PDF, or DOCX.",
         )
 
-    file_path = UPLOAD_FOLDER / filename
+    file.file.seek(0, 2)
+    file_size = file.file.tell()
+    file.file.seek(0)
+    if file_size > MAX_UPLOAD_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail="Files must be 20 MB or smaller.",
+        )
+
+    manager = _document_manager(current_user)
+    file_path = manager.upload_folder / filename
     if file_path.exists():
         raise HTTPException(
             status_code=409,
-            detail="This document already exists in the knowledge base.",
+            detail="This document already exists in your library.",
         )
 
     try:
@@ -100,14 +205,14 @@ def upload_document(file: UploadFile = File(...)):
             shutil.copyfileobj(file.file, saved_file)
 
         try:
-            result = document_indexer.index_document(file_path, filename)
+            result = manager.indexer.index_document(file_path, filename)
         except IncompatibleEmbeddingError:
             logger.info(
-                "Existing FAISS index uses a different embedding method; "
-                "rebuilding it from all uploaded documents."
+                "Existing user index uses a different embedding method; "
+                "rebuilding the user's index."
             )
-            document_manager.rebuild_index()
-            store = FAISSVectorStore.load()
+            manager.rebuild_index()
+            store = FAISSVectorStore.load(str(manager.vector_folder))
             result = {
                 "chunks_added": sum(
                     chunk.get("source") == filename
@@ -118,7 +223,6 @@ def upload_document(file: UploadFile = File(...)):
         if not result:
             raise RuntimeError("Document indexing returned no result.")
 
-        rag_pipeline.refresh()
         logger.info(
             "Indexed document %s with %d chunks.",
             filename,
@@ -140,9 +244,9 @@ def upload_document(file: UploadFile = File(...)):
 
 
 @app.get("/documents")
-def get_documents():
+def get_documents(current_user: dict = Depends(get_current_user)):
     try:
-        documents = rag_pipeline.indexed_documents()
+        documents = _document_manager(current_user).list_documents()
         return {"documents": documents, "count": len(documents)}
     except Exception as error:
         logger.exception("Document listing failed.")
@@ -153,10 +257,12 @@ def get_documents():
 
 
 @app.delete("/documents/{filename}")
-def delete_document(filename: str):
+def delete_document(
+    filename: str,
+    current_user: dict = Depends(get_current_user),
+):
     try:
-        result = document_manager.delete_document(filename)
-        rag_pipeline.refresh()
+        result = _document_manager(current_user).delete_document(filename)
         return {
             "message": "Document deleted successfully.",
             "filename": filename,
@@ -173,10 +279,12 @@ def delete_document(filename: str):
 
 
 @app.post("/documents/{filename}/reindex")
-def reindex_document(filename: str):
+def reindex_document(
+    filename: str,
+    current_user: dict = Depends(get_current_user),
+):
     try:
-        result = document_manager.reindex_document(filename)
-        rag_pipeline.refresh()
+        result = _document_manager(current_user).reindex_document(filename)
         return {
             "message": "Knowledge base re-indexed successfully.",
             "filename": filename,

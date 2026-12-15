@@ -1,99 +1,153 @@
 import tempfile
 import unittest
-from io import BytesIO
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
-from fastapi import UploadFile
+import numpy as np
+from fastapi.testclient import TestClient
 
 from backend import main
-from document_ai.indexer import DocumentIndexer
-from document_ai.manager import DocumentManager
-from rag.rag_pipeline import RAGPipeline
-from vector_store.faiss_store import IncompatibleEmbeddingError
+from backend.database.users import get_user_by_email
+from config.settings import settings
 
 
-class UploadRouteTests(unittest.TestCase):
-    def test_local_indexing_and_answer_fallback_need_no_hosted_provider(self):
+class FakeEmbedder:
+    def embed(self, text):
+        return self.embed_many([text])[0]
+
+    def embed_many(self, texts):
+        vectors = np.zeros((len(texts), 384), dtype=np.float32)
+        vectors[:, 0] = 1.0
+        return vectors
+
+
+class UnavailableLLM:
+    def generate(self, prompt):
+        raise RuntimeError("Not configured during tests.")
+
+
+class UserDocumentIsolationTests(unittest.TestCase):
+    def test_accounts_only_list_query_and_delete_their_own_documents(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             root = Path(temporary_directory)
-            upload_folder = root / "uploads"
-            vector_folder = root / "vector_data"
-            upload_folder.mkdir()
-            llm = Mock()
-            llm.generate.side_effect = RuntimeError(
-                "Inference provider credits are unavailable."
-            )
-
-            with (
-                patch("document_ai.indexer.VECTOR_FOLDER", vector_folder),
-                patch("document_ai.manager.UPLOAD_FOLDER", upload_folder),
-                patch("document_ai.manager.VECTOR_FOLDER", vector_folder),
-                patch("rag.rag_pipeline.VECTOR_FOLDER", vector_folder),
-            ):
-                indexer = DocumentIndexer()
-                manager = DocumentManager()
-                pipeline = RAGPipeline(llm=llm)
-                upload = UploadFile(
-                    filename="lighthouse.txt",
-                    file=BytesIO(
-                        b"The orange lighthouse stands beside a quiet harbor."
-                    ),
-                )
-
-                with (
-                    patch.object(main, "UPLOAD_FOLDER", upload_folder),
-                    patch.object(main, "document_indexer", indexer),
-                    patch.object(main, "document_manager", manager),
-                    patch.object(main, "rag_pipeline", pipeline),
-                ):
-                    uploaded = main.upload_document(upload)
-                    result = main.ask_question(
-                        main.QuestionRequest(
-                            question="What color is the lighthouse?"
-                        )
-                    )
-
-            self.assertGreater(uploaded["chunks_added"], 0)
-            self.assertIn("orange", result["answer"])
-            self.assertEqual(result["sources"][0]["source"], "lighthouse.txt")
-
-    def test_upload_rebuilds_incompatible_index_before_adding_new_vectors(self):
-        with tempfile.TemporaryDirectory() as temporary_directory:
-            indexer = Mock()
-            indexer.index_document.side_effect = IncompatibleEmbeddingError(
-                "Embedding metadata is missing."
-            )
-            manager = Mock()
-            store = Mock()
-            store.chunks = [
-                {"source": "existing.txt"},
-                {"source": "new.txt"},
-                {"source": "new.txt"},
-            ]
-            pipeline = Mock()
-            upload = UploadFile(
-                filename="new.txt",
-                file=BytesIO(b"new document"),
-            )
+            from document_ai import indexer
+            from rag import rag_pipeline
 
             with (
                 patch.object(
-                    main,
-                    "UPLOAD_FOLDER",
-                    Path(temporary_directory),
+                    settings,
+                    "JWT_SECRET_KEY",
+                    "test-secret-key-with-at-least-32-characters",
                 ),
-                patch.object(main, "document_indexer", indexer),
-                patch.object(main, "document_manager", manager),
-                patch.object(main, "rag_pipeline", pipeline),
-                patch.object(main.FAISSVectorStore, "load", return_value=store),
+                patch.object(
+                    settings,
+                    "USER_DATABASE_PATH",
+                    str(root / "users.sqlite3"),
+                ),
+                patch.object(main, "UPLOAD_FOLDER", root / "uploads"),
+                patch.object(main, "VECTOR_FOLDER", root / "vector_data"),
+                patch.object(indexer, "Embedder", FakeEmbedder),
+                patch.object(rag_pipeline, "Embedder", FakeEmbedder),
+                patch.object(rag_pipeline, "GroqService", UnavailableLLM),
+                TestClient(main.app) as client,
             ):
-                result = main.upload_document(upload)
+                first = client.post(
+                    "/auth/register",
+                    json={
+                        "email": "first@example.com",
+                        "password": "first-user-password",
+                    },
+                )
+                second = client.post(
+                    "/auth/register",
+                    json={
+                        "email": "second@example.com",
+                        "password": "second-user-password",
+                    },
+                )
+                self.assertEqual(first.status_code, 200)
+                self.assertEqual(second.status_code, 200)
+                login = client.post(
+                    "/auth/login",
+                    json={
+                        "email": "FIRST@example.com",
+                        "password": "first-user-password",
+                    },
+                )
+                self.assertEqual(login.status_code, 200)
+                rejected_login = client.post(
+                    "/auth/login",
+                    json={
+                        "email": "first@example.com",
+                        "password": "incorrect-password",
+                    },
+                )
+                self.assertEqual(rejected_login.status_code, 401)
+                self.assertEqual(
+                    rejected_login.json()["detail"],
+                    "The email or password is incorrect. "
+                    "Please check both and try again.",
+                )
+                first_headers = {
+                    "Authorization": f"Bearer {first.json()['access_token']}"
+                }
+                second_headers = {
+                    "Authorization": f"Bearer {second.json()['access_token']}"
+                }
 
-            self.assertEqual(result["filename"], "new.txt")
-            self.assertEqual(result["chunks_added"], 2)
-            manager.rebuild_index.assert_called_once_with()
-            pipeline.refresh.assert_called_once_with()
+                self.assertEqual(client.get("/documents").status_code, 401)
+                upload = client.post(
+                    "/upload",
+                    headers=first_headers,
+                    files={
+                        "file": (
+                            "lighthouse.txt",
+                            b"The orange lighthouse stands beside the harbor.",
+                            "text/plain",
+                        )
+                    },
+                )
+                self.assertEqual(upload.status_code, 200, upload.text)
+
+                first_documents = client.get(
+                    "/documents",
+                    headers=first_headers,
+                )
+                second_documents = client.get(
+                    "/documents",
+                    headers=second_headers,
+                )
+                self.assertEqual(
+                    [item["filename"] for item in first_documents.json()["documents"]],
+                    ["lighthouse.txt"],
+                )
+                self.assertEqual(second_documents.json()["documents"], [])
+
+                second_answer = client.post(
+                    "/ask",
+                    headers=second_headers,
+                    json={"question": "What color is the lighthouse?"},
+                )
+                self.assertIn("no indexed documents", second_answer.json()["answer"])
+
+                first_answer = client.post(
+                    "/ask",
+                    headers=first_headers,
+                    json={"question": "What color is the lighthouse?"},
+                )
+                self.assertEqual(first_answer.status_code, 200)
+                self.assertIn("orange", first_answer.json()["answer"].lower())
+                self.assertNotIn("sources", first_answer.json())
+
+                forbidden_delete = client.delete(
+                    "/documents/lighthouse.txt",
+                    headers=second_headers,
+                )
+                self.assertEqual(forbidden_delete.status_code, 404)
+                user_id = get_user_by_email("first@example.com")["id"]
+                self.assertTrue(
+                    (root / "uploads" / user_id / "lighthouse.txt").exists()
+                )
 
 
 if __name__ == "__main__":

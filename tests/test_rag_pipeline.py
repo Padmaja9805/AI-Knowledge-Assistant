@@ -184,11 +184,15 @@ class RAGPipelineTests(unittest.TestCase):
                 places=5,
             )
 
-    def test_answer_returns_matching_passages_if_hosted_model_fails(self):
+    def test_answer_returns_one_relevant_statement_if_hosted_model_fails(self):
         pipeline, _ = self.make_pipeline([
             chunk(
                 "exercise.txt",
-                text="Kali Linux and Metasploitable machines were used in the exercise.",
+                text=(
+                    "Kali Linux and Metasploitable machines were used in "
+                    "the exercise. The exercise lasted four weeks. A report "
+                    "was delivered at the end."
+                ),
             ),
         ])
         pipeline.llm.generate = Mock(
@@ -197,9 +201,35 @@ class RAGPipelineTests(unittest.TestCase):
 
         result = pipeline.answer("What machines were used in the exercise?")
 
-        self.assertIn("hosted answer service is unavailable", result["answer"])
+        self.assertIn("answer service is temporarily unavailable", result["answer"])
         self.assertIn("Kali Linux and Metasploitable", result["answer"])
+        self.assertNotIn("four weeks", result["answer"])
+        self.assertNotIn("- ", result["answer"])
         self.assertEqual(result["sources"][0]["source"], "exercise.txt")
+
+    def test_answer_prompt_synthesizes_document_facts_and_labels_general_context(self):
+        pipeline, llm = self.make_pipeline([
+            chunk(
+                "private-report.pdf",
+                text="The device recorded 18.4°C on 12 May.",
+            ),
+        ])
+
+        pipeline.answer("What temperature was recorded?")
+
+        prompt = llm.prompts[0]
+        self.assertIn("Preserve names, dates, quantities", prompt)
+        self.assertIn("relevant, reliable general knowledge", prompt)
+        self.assertIn('"Additional context"', prompt)
+        self.assertIn("Never present outside knowledge as a claim made by the document", prompt)
+        self.assertIn("Start with a direct answer", prompt)
+        self.assertIn("Keep answers concise and complete", prompt)
+        self.assertIn("Finish with a complete sentence", prompt)
+        self.assertIn("Connect related facts", prompt)
+        self.assertIn("Distinguish stated facts from interpretations", prompt)
+        self.assertIn("Do not copy sentences with only minor changes", prompt)
+        self.assertIn("If only part of the question is answered", prompt)
+        self.assertNotIn("private-report.pdf", prompt)
 
     def test_source_metadata_contains_similarity_and_excerpt(self):
         pipeline, _ = self.make_pipeline([
@@ -375,6 +405,54 @@ class RAGPipelineTests(unittest.TestCase):
             )
         )
 
+    def test_specific_explanation_is_not_treated_as_a_document_overview(self):
+        self.assertFalse(
+            RAGPipeline._is_overview_question(
+                "Explain how the report calculated its total cost."
+            )
+        )
+        self.assertFalse(
+            RAGPipeline._is_overview_question(
+                "Explain the report's final recommendation."
+            )
+        )
+        self.assertTrue(
+            RAGPipeline._is_overview_question(
+                "Explain the entire report."
+            )
+        )
+
+    def test_direct_questions_rank_matching_chunks_and_limit_context(self):
+        matching = chunk(
+            "report.txt",
+            text="The lighthouse is orange.",
+        )
+        matching["score"] = 0.55
+        distractor = chunk(
+            "report.txt",
+            1,
+            text="The harbor has several shipping routes.",
+        )
+        distractor["score"] = 0.65
+        additional_chunks = [
+            chunk("report.txt", index, f"Section {index} discusses unrelated details.")
+            for index in range(2, 8)
+        ]
+        for item in additional_chunks:
+            item["score"] = 0.6
+
+        pipeline, _ = self.make_pipeline(
+            [matching, distractor, *additional_chunks]
+        )
+
+        results = pipeline._retrieve(
+            "What color is the lighthouse?",
+            [1.0, 0.0],
+            [],
+        )
+
+        self.assertEqual(results[0]["chunk"]["text"], "The lighthouse is orange.")
+        self.assertLessEqual(len(results), 4)
 
 if __name__ == "__main__":
     unittest.main()

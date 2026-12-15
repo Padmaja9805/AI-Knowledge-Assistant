@@ -1,5 +1,6 @@
 from pathlib import Path
 import shutil
+import uuid
 
 from document_ai.indexer import DocumentIndexer
 from vector_store.faiss_store import FAISSVectorStore
@@ -17,13 +18,24 @@ SUPPORTED_EXTENSIONS = {
 
 class DocumentManager:
 
-    def __init__(self):
+    def __init__(self, user_id=None, upload_root=None, vector_root=None):
+        upload_root = Path(upload_root or UPLOAD_FOLDER)
+        vector_root = Path(vector_root or VECTOR_FOLDER)
 
-        self.indexer = DocumentIndexer()
+        if user_id is not None:
+            try:
+                user_id = uuid.UUID(user_id).hex
+            except (TypeError, ValueError, AttributeError) as error:
+                raise ValueError("Invalid user identifier.") from error
+            self.upload_folder = upload_root / user_id
+            self.vector_folder = vector_root / user_id
+        else:
+            self.upload_folder = upload_root
+            self.vector_folder = vector_root
 
-        UPLOAD_FOLDER.mkdir(
-            exist_ok=True
-        )
+        self.upload_folder.mkdir(parents=True, exist_ok=True)
+        self.vector_folder.parent.mkdir(parents=True, exist_ok=True)
+        self.indexer = DocumentIndexer(vector_folder=self.vector_folder)
 
     # ------------------------------------------
     # LIST DOCUMENTS
@@ -33,7 +45,7 @@ class DocumentManager:
 
         documents = []
 
-        for file_path in UPLOAD_FOLDER.iterdir():
+        for file_path in self.upload_folder.iterdir():
 
             if not file_path.is_file():
                 continue
@@ -57,10 +69,10 @@ class DocumentManager:
 
     def document_exists(self, filename):
 
-        if Path(filename).name != filename:
+        if Path(filename.replace("\\", "/")).name != filename:
             return False
 
-        file_path = UPLOAD_FOLDER / filename
+        file_path = self.upload_folder / filename
 
         return file_path.exists()
 
@@ -70,10 +82,10 @@ class DocumentManager:
 
     def delete_document(self, filename):
 
-        if Path(filename).name != filename:
+        if Path(filename.replace("\\", "/")).name != filename:
             raise FileNotFoundError("Document not found.")
 
-        file_path = UPLOAD_FOLDER / filename
+        file_path = self.upload_folder / filename
 
         if not file_path.exists():
 
@@ -91,10 +103,10 @@ class DocumentManager:
 
     def reindex_document(self, filename):
 
-        if Path(filename).name != filename:
+        if Path(filename.replace("\\", "/")).name != filename:
             raise FileNotFoundError("Document not found.")
 
-        file_path = UPLOAD_FOLDER / filename
+        file_path = self.upload_folder / filename
 
         if not file_path.exists():
 
@@ -112,7 +124,7 @@ class DocumentManager:
 
         documents = []
 
-        for file_path in UPLOAD_FOLDER.iterdir():
+        for file_path in self.upload_folder.iterdir():
 
             if not file_path.is_file():
                 continue
@@ -131,11 +143,8 @@ class DocumentManager:
 
         if not documents:
 
-            if VECTOR_FOLDER.exists():
-
-                shutil.rmtree(
-                    VECTOR_FOLDER
-                )
+            if self.vector_folder.exists():
+                shutil.rmtree(self.vector_folder)
 
             return {
                 "documents": 0,
@@ -157,11 +166,10 @@ class DocumentManager:
         for file_path in documents:
 
             result = (
-                self.indexer
-                .index_document_into_store(
+                self.indexer.index_document_into_store(
                     file_path,
                     file_path.name,
-                    store
+                    store,
                 )
             )
 
@@ -179,9 +187,7 @@ class DocumentManager:
         # SAVE VECTOR STORE
         # ------------------------------------------
 
-        store.save(
-            str(VECTOR_FOLDER)
-        )
+        store.save(str(self.vector_folder))
 
         return {
             "documents": len(documents),
